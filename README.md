@@ -15,6 +15,8 @@ and (optionally) OpenMP. The image decoding uses a minified build of stb_image
 and stb_image_resize2 (PNG and JPEG only), embedded at the end of `gemma.c`.
 See [Image decoding](#image-decoding).
 
+Gemma 4 models are not supported yet, see [Roadmap](#roadmap).
+
 The project started as a learning attempt to understand how LLMs work
 end-to-end, inspired by [llama2.c](https://github.com/karpathy/llama2.c).
 
@@ -614,6 +616,8 @@ real HuggingFace checkpoint, and serve as a side-by-side reference.
 - CPU only. No GPU, no distributed anything.
 
 ## Roadmap
+
+No promises, updates when I feel like it :P
 
 - [ ] Clean up the messy code of `export.py`
 - [ ] KV cache quantization

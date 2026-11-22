@@ -3,6 +3,7 @@ __pycache__/
 venv/
 exported/
 models/
+train/
 *.bin
 *.o
 *.obj

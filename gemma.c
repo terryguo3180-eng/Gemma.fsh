@@ -7,17 +7,17 @@
  *   03   573  errors & memory: logging, checked alloc, file reads
  *   04   710  model config: siglip vision + gemma text, from file
  *   05   826  tokenizer: byte-pair encoding
- *   06  1097  weights: tensors, layers, decoders, load (read / mmap)
- *   07  2140  runtime buffers: kv cache & scratch, allocated once
- *   08  2398  performance counters
- *   09  2500  math: normalization & fp32 lane helpers
- *   10  4244  image preprocess: resize, pan & scan crops
- *   11  4386  forward passes: vision tower, text decode, prefill
- *   12  5596  sampling: argmax, top-k / top-p, repet. penalty
- *   13  5950  front-end: settings, sample loop, generate, chat
- *   14  6793  setup: --verbose report, model load, cleanup
- *   15  6923  cli: argument parsing, printing, main
- *   16  7494  embedded stb_image / resize2 blob (do not edit)
+ *   06  1227  weights: tensors, layers, decoders, load (read / mmap)
+ *   07  2270  runtime buffers: kv cache & scratch, allocated once
+ *   08  2528  performance counters
+ *   09  2630  math: normalization & fp32 lane helpers
+ *   10  4374  image preprocess: resize, pan & scan crops
+ *   11  4516  forward passes: vision tower, text decode, prefill
+ *   12  5726  sampling: argmax, top-k / top-p, repet. penalty
+ *   13  6080  front-end: settings, sample loop, generate, chat
+ *   14  6923  setup: --verbose report, model load, cleanup
+ *   15  7053  cli: argument parsing, printing, main
+ *   16  7624  embedded stb_image / resize2 blob (do not edit)
  * </toc>
  */
 
@@ -984,6 +984,66 @@ fail:
   return NULL;
 }
 
+typedef struct {
+  int rank;
+  int pos;
+} MergePair;
+
+static inline bool merge_pair_less(const MergePair *a, const MergePair *b) {
+  if (a->rank != b->rank) {
+    return a->rank < b->rank;
+  }
+  return a->pos < b->pos;
+}
+
+static void merge_heap_push(MergePair *heap, int *size, MergePair val) {
+  int i = (*size)++;
+  heap[i] = val;
+  while (i > 0) {
+    int parent = (i - 1) / 2;
+    if (!merge_pair_less(&heap[i], &heap[parent])) {
+      break;
+    }
+    MergePair tmp = heap[i];
+    heap[i] = heap[parent];
+    heap[parent] = tmp;
+    i = parent;
+  }
+}
+
+static MergePair merge_heap_pop(MergePair *heap, int *size) {
+  MergePair top = heap[0];
+  heap[0] = heap[--(*size)];
+
+  int i = 0;
+  for (;;) {
+    int left = 2 * i + 1, right = left + 1, best = i;
+    if (left < *size && merge_pair_less(&heap[left], &heap[best])) {
+      best = left;
+    }
+    if (right < *size && merge_pair_less(&heap[right], &heap[best])) {
+      best = right;
+    }
+    if (best == i) {
+      break;
+    }
+    MergePair tmp = heap[i];
+    heap[i] = heap[best];
+    heap[best] = tmp;
+    i = best;
+  }
+  return top;
+}
+
+/* rank of merging (left, right), or -1 if the pair has no merge rule */
+static inline int merge_rank(GemmaTokenizer *tok, int left, int right) {
+  if (left < 0 || right < 0) {
+    return -1;
+  }
+  Merge *m = get_merge_rec(tok, tok->vocab[left], tok->vocab[right]);
+  return m == NULL ? -1 : m->rank;
+}
+
 /* minimal byte-pair encoding algorithm implementation */
 void encode(GemmaTokenizer *tok, const char *text, size_t len, int *tokens,
             int spos, int *ntok) {
@@ -1038,45 +1098,115 @@ void encode(GemmaTokenizer *tok, const char *text, size_t len, int *tokens,
     }
   }
 
-  /* keep merging the highest-rank pair until nothing left */
-  for (;;) {
-    int bestr = 2147483647;
-    Merge *best = NULL;
+  if (tok_i < 2) {
+    *ntok += tok_i;
+    return;
+  }
 
-    /* find the merge with best rank */
-    for (int i = 0; i < tok_i - 1; i++) {
-      char *str1 = tok->vocab[tokens[i]];
-      char *str2 = tok->vocab[tokens[i + 1]];
+  /* at most 3 * n heap entries: n - 1 initial pairs, then <= 2 per merge */
+  int n = tok_i;
+  int *next = malloc_ckd(n, sizeof(*next));
+  int *prev = malloc_ckd(n, sizeof(*prev));
+  char *merged = malloc_ckd(2 * (size_t)tok->maxlen + 1, 1);
+  MergePair *heap = malloc_ckd(3 * (size_t)n, sizeof(*heap));
+  MergePair *deferred = malloc_ckd(2 * (size_t)n, sizeof(*deferred));
+  if (next == NULL || prev == NULL || merged == NULL || heap == NULL ||
+      deferred == NULL) {
+    free(next);
+    free(prev);
+    free(merged);
+    free(heap);
+    free(deferred);
+    log_error("memory allocation failed while encoding");
+    *ntok += n; /* leave the codepoint tokens unmerged */
+    return;
+  }
 
-      Merge *merge = get_merge_rec(tok, str1, str2);
-      if (merge != NULL && merge->rank < bestr) {
-        bestr = merge->rank;
-        best = merge;
-      }
-    }
+  for (int i = 0; i < n; i++) {
+    next[i] = i + 1;
+    prev[i] = i - 1;
+  }
+  next[n - 1] = -1;
 
-    if (best == NULL)
-      break; /* no more merges */
-
-    int i = 0;
-    while (i < tok_i - 1) {
-      Merge pair = {.str1 = tok->vocab[tokens[i]],
-                    .str2 = tok->vocab[tokens[i + 1]]};
-      if (cmp_merge(&pair, best) == 0) {
-        /* merge the pair, left shift all the tokens on its right side */
-        char merged[128];
-        snprintf(merged, sizeof(merged), "%s%s", best->str1, best->str2);
-        tokens[i] = get_token_idx(tok, merged);
-        for (int j = i + 1; j < tok_i - 1; j++) {
-          tokens[j] = tokens[j + 1];
-        }
-        tok_i--;
-      }
-      i++;
+  int heap_size = 0;
+  for (int i = 0; i + 1 < n; i++) {
+    int rank = merge_rank(tok, tokens[i], tokens[i + 1]);
+    if (rank >= 0) {
+      MergePair val = {.rank = rank, .pos = i};
+      merge_heap_push(heap, &heap_size, val);
     }
   }
 
-  *ntok += tok_i;
+  /* one round: fix the best rank, merge every live occurrence left to right,
+   * and defer the pairs it creates to the next round */
+  while (heap_size > 0) {
+    MergePair top = merge_heap_pop(heap, &heap_size);
+    int pass_rank = top.rank;
+    int ndefer = 0;
+
+    do {
+      int li = top.pos;
+
+      /* skip entries invalidated by an earlier merge in this round */
+      if (next[li] >= 0) {
+        int ri = next[li];
+        if (merge_rank(tok, tokens[li], tokens[ri]) == pass_rank) {
+          /* the merged symbol is a vocabulary entry by construction */
+          strcpy(merged, tok->vocab[tokens[li]]);
+          strcat(merged, tok->vocab[tokens[ri]]);
+          int id = get_token_idx(tok, merged);
+          if (id >= 0) {
+            tokens[li] = id;
+            int nx = next[ri];
+            next[li] = nx;
+            if (nx >= 0) {
+              prev[nx] = li;
+            }
+            next[ri] = -2; /* mark ri as merged away */
+
+            int p = prev[li];
+            if (p >= 0) {
+              int rank = merge_rank(tok, tokens[p], tokens[li]);
+              if (rank >= 0) {
+                MergePair val = {.rank = rank, .pos = p};
+                deferred[ndefer++] = val;
+              }
+            }
+            if (nx >= 0) {
+              int rank = merge_rank(tok, tokens[li], tokens[nx]);
+              if (rank >= 0) {
+                MergePair val = {.rank = rank, .pos = li};
+                deferred[ndefer++] = val;
+              }
+            }
+          }
+        }
+      }
+
+      if (heap_size == 0 || heap[0].rank != pass_rank) {
+        break;
+      }
+      top = merge_heap_pop(heap, &heap_size);
+    } while (1);
+
+    for (int i = 0; i < ndefer; i++) {
+      merge_heap_push(heap, &heap_size, deferred[i]);
+    }
+  }
+
+  /* compact the surviving tokens; the list head is always index 0 */
+  int out = 0;
+  for (int i = 0; i >= 0; i = next[i]) {
+    tokens[out++] = tokens[i];
+  }
+
+  free(next);
+  free(prev);
+  free(merged);
+  free(heap);
+  free(deferred);
+
+  *ntok += out;
 }
 
 const char *decode(GemmaTokenizer *tok, int id, char *bbuf) {
@@ -6257,11 +6387,11 @@ InjectData longimage_inject_next(GemmaModel *model, InjectContext *ctx,
    * to the model */
 
   /* template:
-   * here is the original image
+   * here is the original image:
    * \n\n<start_of_image>
    * [full image soft tokens]
    * <end_of_image>\n\n
-   * and here are some crops to help you see better
+   * and here are some crops to help you see better:
    * \n\n<start_of_image>
    * [crop 1 soft tokens]
    * <end_of_image>\n\n

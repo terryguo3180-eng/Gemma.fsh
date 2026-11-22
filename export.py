@@ -52,7 +52,7 @@ dtype_map: dict[torch.dtype, int] = {
 def export_hf(
   model_path: str,
   export_path: str,
-  dtype: torch.dtype = torch.float16,
+  dtype: torch.dtype = torch.float32,
   quant: bool = False,
   cache_dir: str | None = None,
 ):
@@ -656,7 +656,7 @@ def load_bin(path: str) -> tuple[GemmaModel, GemmaTokenizer]:
       b"f32": torch.float32,
       b"f16": torch.float16,
       b"b16": torch.bfloat16,
-    }[f.read(2)]
+    }[f.read(3)]
 
     quant = f.read(1) == b"Q"
 

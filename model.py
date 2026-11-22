@@ -7,9 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# Requires Python 3.12+. Remove the 'type' keyword if your version is lower than that
-# I personally like to write it this way :D
-type Tensor = torch.Tensor
+Tensor = torch.Tensor
 
 def cast_as[T](template: T, value) -> T:
   """
@@ -69,7 +67,9 @@ class GemmaConfig:
 
 
 class Embedding(nn.Module):
-  def __init__(self, vocab_size: int, embed_dim: int, quant: bool, dtype: torch.dtype):
+  def __init__(
+    self, vocab_size: int, embed_dim: int, quant: bool, dtype: torch.dtype
+  ):
     super().__init__()
     if quant:
       self.weight = nn.Parameter(
@@ -81,16 +81,18 @@ class Embedding(nn.Module):
         torch.empty(vocab_size, dtype=dtype), requires_grad=False
       )
     else:
-      self.weight = nn.Parameter(
-        torch.rand((vocab_size, embed_dim), dtype=dtype) * (2*vocab_size**-0.5) - 1
-      )
+      self.weight = nn.Parameter(torch.rand(
+        (vocab_size, embed_dim), dtype=dtype
+      ) * (2*vocab_size**-0.5) - 1)
     self.quant = quant
     self.dtype = dtype
 
   def forward(self, x: Tensor):
     if self.quant:
       assert not self.training
-      return (self.weight[x] * self.weight_scaler[x].unsqueeze(-1)).to(self.dtype)
+      return (
+        self.weight[x] * self.weight_scaler[x].unsqueeze(-1)
+      ).to(self.dtype)
     else:
       return self.weight[x]
 
@@ -98,22 +100,27 @@ class Embedding(nn.Module):
     self.quant = True
 
     weight = self.weight
-    abs_max = weight.abs().amax(1, keepdim=True).clamp_min(1e-8)  # (vocab_size, 1)
+    # (vocab_size, 1)
+    abs_max = weight.abs().amax(1, keepdim=True).clamp_min(1e-8)
     scales = abs_max / 127.0  # (vocab_size, 1)
     quantized = torch.round(weight / scales).clamp(-127, 127).to(torch.int8)
 
     self.weight.requires_grad = False
     self.weight.data = quantized
-    self.weight_scaler = nn.Parameter(scales.squeeze(1).to(self.dtype), requires_grad=False)
+    self.weight_scaler = nn.Parameter(
+      scales.squeeze(1).to(self.dtype), requires_grad=False
+    )
 
-  # Pylance doesn't prompt the signature of forward() when calling nn.Module objects
-  # This is my way to get around this, basically appending this line of code for every
-  # class, and use model.call(...) instead of model(...)
+  # Pylance doesn't prompt the signature of forward() when calling nn.Module
+  # objects. This is my way to get around this, basically appending this line
+  # of code for every class, and use model.call(...) instead of model(...)
   call = cast_as(forward, nn.Module.__call__)
 
 
 class Linear(nn.Module):
-  def __init__(self, fan_in: int, fan_out: int, quant: bool, dtype: torch.dtype):
+  def __init__(
+    self, fan_in: int, fan_out: int, quant: bool, dtype: torch.dtype
+  ):
     super().__init__()
     if quant:
       self.weight = nn.Parameter(
@@ -140,8 +147,9 @@ class Linear(nn.Module):
       x_abs_max = x_fp32.abs().amax(-1, keepdim=True).clamp_min(1e-8)
       x_scale = x_abs_max / 127.0
       x_q = torch.round(x_fp32 / x_scale).clamp(-127, 127).to(torch.int8)
-      # torch._int_mm is extremely slow on my CPU, and I can't find a better substitution
-      # in the PyTorch ecosystem. You would need to write C++ extensions to really boost this up
+      # torch._int_mm is extremely slow on my CPU, and I can't find a better
+      # substitution in the PyTorch ecosystem. You would need to write C++
+      # extensions to really boost this up
       out = torch._int_mm(x_q, self.weight)  # type: ignore
       out = (out.float() * x_scale * self.weight_scaler.float()).to(self.dtype)
       return out.reshape(*orig_shape[:-1], -1).to(self.dtype)
@@ -158,7 +166,9 @@ class Linear(nn.Module):
 
     self.weight.requires_grad = False
     self.weight.data = quantized
-    self.weight_scaler = nn.Parameter(scales.to(self.dtype), requires_grad=False)
+    self.weight_scaler = nn.Parameter(
+      scales.to(self.dtype), requires_grad=False
+    )
 
   call = cast_as(forward, nn.Module.__call__)
 
@@ -168,7 +178,8 @@ class RMSNorm(nn.Module):
     super().__init__()
     self.eps = eps
 
-    self.weight = nn.Parameter(torch.zeros(dim))  # It's added by 1 in the forward pass
+    # It's added by 1 in the forward pass
+    self.weight = nn.Parameter(torch.zeros(dim))
 
   def forward(self, x: Tensor):
     x_fp32 = x.float()
@@ -179,8 +190,12 @@ class RMSNorm(nn.Module):
   call = cast_as(forward, nn.Module.__call__)
 
 
-def precompute_freqs_cis(dim: int, max_seq_len: int, theta: float, scale: int = 1):
-  freqs = (theta * torch.ones(dim // 2))**(-2 * torch.arange(dim // 2).float() / dim)
+def precompute_freqs_cis(
+  dim: int, max_seq_len: int, theta: float, scale: int = 1
+):
+  freqs = (theta * torch.ones(dim // 2))**(
+    -2 * torch.arange(dim // 2).float() / dim
+  )
   freqs /= scale
   freqs = torch.outer(torch.arange(max_seq_len), freqs)
   freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
@@ -234,9 +249,11 @@ class GemmaAttention(nn.Module):
     xk = self.k_proj.call(x)  # (B, T, kv_size)
     xv = self.v_proj.call(x)  # (B, T, kv_size)
 
-    xq = xq.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)  # (B, n_heads, T, head_dim)
-    xk = xk.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)  # (B, n_kv_heads, T, head_dim)
-    xv = xv.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)  # (B, n_kv_heads, T, head_dim)
+    # (B, n_heads, T, head_dim)
+    xq = xq.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+    # (B, n_kv_heads, T, head_dim)
+    xk = xk.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+    xv = xv.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
     if self.use_qk_norm:
       xq = self.q_norm.call(xq)
@@ -256,8 +273,9 @@ class GemmaAttention(nn.Module):
       val.index_copy_(2, positions, xv)
 
     if self.n_kv_heads != self.n_heads:
-      key = key.repeat_interleave(self.n_qs_per_kv, 1)  # (B, n_heads, seq_len, head_dim)
-      val = val.repeat_interleave(self.n_qs_per_kv, 1)  # (B, n_heads, seq_len, head_dim)
+      # (B, n_heads, seq_len, head_dim)
+      key = key.repeat_interleave(self.n_qs_per_kv, 1)
+      val = val.repeat_interleave(self.n_qs_per_kv, 1)
 
     scores = xq @ key.mT * self.scaling  # (B, n_heads, T, seq_len)
     if self.attn_softcaping != 0:
@@ -266,7 +284,8 @@ class GemmaAttention(nn.Module):
     
     att = scores.softmax(-1)
     out = (att @ val).transpose(1, 2)  # (B, T, n_heads, head_dim)
-    out = out.reshape(B, T, self.n_heads * self.head_dim)  # (B, T, n_heads * head_dim)
+    # (B, T, n_heads * head_dim)
+    out = out.reshape(B, T, self.n_heads * self.head_dim)
     out = self.o_proj.call(out)  # (B, T, C)
     return out
     
@@ -352,10 +371,18 @@ class SiglipAttention(nn.Module):
     self.o_proj = Linear(vconf.hidden_dim, vconf.hidden_dim, *qd)
 
     # Siglip uses biases here
-    self.q_bias = nn.Parameter(torch.empty(vconf.hidden_dim, dtype=config.dtype))
-    self.k_bias = nn.Parameter(torch.empty(vconf.hidden_dim, dtype=config.dtype))
-    self.v_bias = nn.Parameter(torch.empty(vconf.hidden_dim, dtype=config.dtype))
-    self.o_bias = nn.Parameter(torch.empty(vconf.hidden_dim, dtype=config.dtype))
+    self.q_bias = nn.Parameter(
+      torch.empty(vconf.hidden_dim, dtype=config.dtype)
+    )
+    self.k_bias = nn.Parameter(
+      torch.empty(vconf.hidden_dim, dtype=config.dtype)
+    )
+    self.v_bias = nn.Parameter(
+      torch.empty(vconf.hidden_dim, dtype=config.dtype)
+    )
+    self.o_bias = nn.Parameter(
+      torch.empty(vconf.hidden_dim, dtype=config.dtype)
+    )
 
     self.use_flash_att = hasattr(F, "scaled_dot_product_attention")
     if not self.use_flash_att:
@@ -402,8 +429,12 @@ class SiglipMLP(nn.Module):
     self.fc1 = Linear(vconf.hidden_dim, vconf.mlp_hidden_size, *qd)
     self.fc2 = Linear(vconf.mlp_hidden_size, vconf.hidden_dim, *qd)
 
-    self.fc1_bias = nn.Parameter(torch.empty(vconf.mlp_hidden_size, dtype=config.dtype))
-    self.fc2_bias = nn.Parameter(torch.empty(vconf.hidden_dim, dtype=config.dtype))
+    self.fc1_bias = nn.Parameter(
+      torch.empty(vconf.mlp_hidden_size, dtype=config.dtype)
+    )
+    self.fc2_bias = nn.Parameter(
+      torch.empty(vconf.hidden_dim, dtype=config.dtype)
+    )
 
   def forward(self, x: Tensor) -> Tensor:
     x = self.fc1.call(x) + self.fc1_bias
@@ -454,8 +485,12 @@ class SiglipVisionEncoder(nn.Module):
       (self.patch_size, self.patch_size),
     )
     num_patches = (self.image_size // self.patch_size) ** 2
-    self.pos_emb = Embedding(num_patches, self.hidden_dim, config.quant, config.dtype)
-    self.layers = nn.ModuleList([SiglipEncoderBlock(config) for _ in range(vconf.n_layers)])
+    self.pos_emb = Embedding(
+      num_patches, self.hidden_dim, config.quant, config.dtype
+    )
+    self.layers = nn.ModuleList(
+      [SiglipEncoderBlock(config) for _ in range(vconf.n_layers)]
+    )
 
     self.patches_per_image = self.image_size // self.patch_size
     tokens_per_side = round(self.tokens_per_image**0.5)
@@ -463,7 +498,9 @@ class SiglipVisionEncoder(nn.Module):
 
     self.post_layernorm = nn.LayerNorm(vconf.hidden_dim, vconf.eps)
     self.avg_pool = nn.AvgPool2d(self.kernal_size, self.kernal_size)
-    self.proj = Linear(self.hidden_dim, config.embed_dim, config.quant, config.dtype)
+    self.proj = Linear(
+      self.hidden_dim, config.embed_dim, config.quant, config.dtype
+    )
     self.norm = RMSNorm(vconf.hidden_dim, vconf.eps)
 
   def forward(self, pixel_values: Tensor) -> Tensor:
@@ -479,9 +516,9 @@ class SiglipVisionEncoder(nn.Module):
     x = self.post_layernorm(x)
 
     B, N, C = x.size()
-    x = self.avg_pool(
-      x.mT.contiguous().view(B, C, self.patches_per_image, self.patches_per_image)
-    )
+    x = self.avg_pool(x.mT.contiguous().view(
+      B, C, self.patches_per_image, self.patches_per_image
+    ))
     x = x.view(B, C, self.tokens_per_image).mT
     x = self.norm.call(x)
     x = self.proj.call(x)
@@ -506,17 +543,21 @@ class GemmaModel(nn.Module):
     else:
       self.multimodal = False
 
-    self.embedding = Embedding(config.vocab_size, config.embed_dim, config.quant, config.dtype)
-    self.layers = nn.ModuleList([GemmaDecoderBlock(config) for _ in range(config.n_layers)])
+    self.embedding = Embedding(
+      config.vocab_size, config.embed_dim, config.quant, config.dtype
+    )
+    self.layers = nn.ModuleList(
+      [GemmaDecoderBlock(config) for _ in range(config.n_layers)]
+    )
     self.final_norm = RMSNorm(config.embed_dim, config.eps)
 
     for name, theta in [
       ("local_freqs_cis", config.local_theta),
       ("global_freqs_cis", config.global_theta),
     ]:
-      self.register_buffer(
-        name, precompute_freqs_cis(config.head_dim, config.max_seq_len * 2, theta)
-      )
+      self.register_buffer(name, precompute_freqs_cis(
+        config.head_dim, config.max_seq_len * 2, theta
+      ))
 
     self.image_start_token = image_start_token
     self.image_end_token = image_end_token
@@ -592,8 +633,12 @@ class GemmaModel(nn.Module):
       get_extra_arg = lambda i: kv_cache_layers[i]
 
     for i, layer in enumerate(self.layers):
-      local_sliding = config.attn_local_layers[i % len(config.attn_local_layers)]
-      freqs_cis = self.local_freqs_cis if local_sliding else self.global_freqs_cis
+      local_sliding = config.attn_local_layers[
+        i % len(config.attn_local_layers)
+      ]
+      freqs_cis = (
+        self.local_freqs_cis if local_sliding else self.global_freqs_cis
+      )
       mask = local_mask if local_sliding else global_mask
       x = layer(x, positions, freqs_cis, mask, get_extra_arg(i))
       
@@ -606,8 +651,10 @@ class GemmaModel(nn.Module):
       x_scale = x_abs_max / 127.0
       x_q = torch.round(x_fp32 / x_scale).clamp(-127, 127).to(torch.int8)
 
-      weight_t = self.embedding.weight.T.contiguous()  # (embed_dim, vocab_size), int8
-      out = torch._int_mm(x_q, weight_t)  # type: ignore  # int32, (B*T, vocab_size)
+      # (embed_dim, vocab_size), int8
+      weight_t = self.embedding.weight.T.contiguous()
+      # int32, (B*T, vocab_size)
+      out = torch._int_mm(x_q, weight_t)  # type: ignore
       logits = (
         out.float() * x_scale * self.embedding.weight_scaler.float()
       ).reshape(*x.shape[:-1], -1).to(config.dtype)
@@ -615,7 +662,9 @@ class GemmaModel(nn.Module):
       logits = x @ self.embedding.weight.T  # (B, T, vocab_size)
 
     if config.logit_softcapping != 0:
-      logits = (logits / config.logit_softcapping).tanh() * config.logit_softcapping
+      logits = (
+        logits / config.logit_softcapping
+      ).tanh() * config.logit_softcapping
 
     return logits
 
